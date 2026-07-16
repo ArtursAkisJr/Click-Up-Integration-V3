@@ -1,70 +1,39 @@
+import logging
 import sys
 from pathlib import Path
+
 sys.path.append(str(Path(__file__).parent.parent))
-import subprocess
-from datetime import datetime
-import logging
+
+from common.clickup_client import ClickUpClient
+from common.db import get_connection
+from common.sync_status import record_sync
 from supabase_upload.tasks_upload import upload_tasks_to_supabase
-import psycopg2
-import os
-from dotenv import load_dotenv
-import json
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-load_dotenv(dotenv_path=Path(__file__).parent.parent / 'env_real.env', override=True)
-SUPABASE_DB_USER = os.getenv('SUPABASE_DB_USER')
-SUPABASE_DB_PASSWORD = os.getenv('SUPABASE_DB_PASSWORD')
-SUPABASE_DB_HOST = os.getenv('SUPABASE_DB_HOST')
-SUPABASE_DB_PORT = os.getenv('SUPABASE_DB_PORT')
-SUPABASE_DB_NAME = os.getenv('SUPABASE_DB_NAME')
 
-def update_sync_status(table_name, status, records_processed, error_message=None):
-    conn = psycopg2.connect(
-        dbname=SUPABASE_DB_NAME,
-        user=SUPABASE_DB_USER,
-        password=SUPABASE_DB_PASSWORD,
-        host=SUPABASE_DB_HOST,
-        port=SUPABASE_DB_PORT
-    )
-    cur = conn.cursor()
-    cur.execute('''
-        INSERT INTO clickup.sync_status (table_name, last_sync_time, sync_status, records_processed, error_message)
-        VALUES (%s, %s, %s, %s, %s)
-        RETURNING id, last_sync_time
-    ''', ('tasks', datetime.now(), status, records_processed, error_message))
-    sync_status_id, sync_status_timestamp = cur.fetchone()
-    conn.commit()
-    cur.close()
-    conn.close()
-    return sync_status_id, sync_status_timestamp
+def get_synced_lists():
+    with get_connection() as conn:
+        cur = conn.cursor()
+        cur.execute('SELECT id, name FROM clickup.lists')
+        return cur.fetchall()
+
 
 def main():
     try:
-        # Run get_tasks.py and capture its output
-        result = subprocess.run(
-            [sys.executable, str(Path(__file__).parent.parent / 'clickup_api' / 'get_tasks.py')],
-            check=True,
-            capture_output=True,
-            text=True
-        )
-        print('---RAW STDOUT START---')
-        print(result.stdout)
-        print('---RAW STDOUT END---')
-        # Extract the last non-empty line for JSON parsing
-        lines = [line for line in result.stdout.splitlines() if line.strip()]
-        tasks = json.loads(lines[-1])
-        print(f"Fetched {len(tasks)} tasks.")
-        # Insert sync status first
-        sync_status_id, sync_status_timestamp = update_sync_status('tasks', 'SUCCESS', len(tasks))
-        # Upload to Supabase with sync_status_id and timestamp
-        upload_tasks_to_supabase(tasks, sync_status_id, sync_status_timestamp)
-        logger.info('Tasks sync completed successfully.')
+        client = ClickUpClient()
+        tasks = []
+        for list_id, list_name in get_synced_lists():
+            tasks.extend(client.get_tasks_for_list(list_id, list_name))
+        sync_status_id, ts = record_sync('tasks', 'SUCCESS', len(tasks))
+        upload_tasks_to_supabase(tasks, sync_status_id, ts)
+        logger.info('Synced %d tasks.', len(tasks))
     except Exception as e:
-        update_sync_status('tasks', 'ERROR', 0, str(e))
-        logger.error(f'Error in sync_tasks: {e}')
-        sys.exit(1)
+        record_sync('tasks', 'ERROR', 0, str(e))
+        logger.error('Error in sync_tasks: %s', e)
+        raise
+
 
 if __name__ == '__main__':
-    main() 
+    main()

@@ -5,11 +5,9 @@ from pathlib import Path
 
 import requests
 
-# Ensure project root is on sys.path so we can import supabase_upload
 sys.path.append(str(Path(__file__).parent.parent))
 
 from supabase_upload.holidays_upload import upload_latvia_holidays
-
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -28,23 +26,18 @@ def fetch_latvia_holidays(year: int) -> list[dict]:
 
 
 def main(target_year: int | None = None) -> None:
-    """
-    Sync Latvia public holidays for the given year into Supabase.
+    """Sync Latvia public holidays into Supabase.
 
-    If target_year is None, uses the current calendar year.
+    With target_year, syncs just that year; otherwise syncs the current AND
+    next year, because the calendar view extends one year ahead and days
+    without holiday rows count as working days.
     """
-    year = target_year or date.today().year
-
-    try:
+    years = [target_year] if target_year else [date.today().year, date.today().year + 1]
+    for year in years:
         holidays = fetch_latvia_holidays(year)
         inserted = upload_latvia_holidays(holidays)
         logger.info(f"Upserted {inserted} Latvia holidays for {year} into Supabase.")
-    except Exception as exc:  # noqa: BLE001
-        logger.error(f"Failed to sync Latvia holidays for {year}: {exc}")
-        sys.exit(1)
 
 
 if __name__ == "__main__":
     main()
-
-
