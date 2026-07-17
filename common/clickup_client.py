@@ -235,11 +235,15 @@ class ClickUpClient:
             params['page'] = page
             data = self._get(f'/team/{self.team_id}/time_entries', params=params)
             page_entries = data.get('data', [])
+            new_count = 0
             for entry in page_entries:
                 entry_id = entry.get('id')
                 if entry_id and entry_id not in seen:
                     seen.add(entry_id)
                     entries.append(entry)
-            if len(page_entries) < PAGE_SIZE:
+                    new_count += 1
+            # The endpoint sometimes ignores `page` and returns the whole date
+            # range every time — a page with nothing new means we have it all.
+            if len(page_entries) < PAGE_SIZE or new_count == 0:
                 return entries
         raise RuntimeError(f'Time entry pagination exceeded {MAX_PAGES} pages')
