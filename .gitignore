@@ -16,4 +16,7 @@ Thumbs.db
 .venv/
 
 # Ignore clickup_api_response files
-clickup_api_response/ 
+clickup_api_response/
+
+# Generated report exports (regenerate with export_utilization.py)
+reports/ 
