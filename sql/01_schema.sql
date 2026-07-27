@@ -40,13 +40,34 @@ CREATE TABLE IF NOT EXISTS clickup.team_members (
 -- HR overrides used by the utilization views. Rows are optional: when a user
 -- has no row here, views fall back to their first time entry as the join date
 -- and assume full-time (40 h/week).
+--
+-- One row per employment PERIOD, not per person, so a change in contracted
+-- hours is a new row rather than an edit that rewrites history: someone who
+-- moves from part-time to full-time gets a closed period at the old rate and an
+-- open one at the new rate. Periods for one user must not overlap, or the
+-- calendar join in clickup_fact_standardhours matches a date twice and doubles
+-- that person's capacity -- see clickup_check_employee_periods.
 CREATE TABLE IF NOT EXISTS clickup.employees (
-    user_id BIGINT PRIMARY KEY,
+    id BIGSERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
     start_date DATE,
     end_date DATE,
     weekly_hours NUMERIC DEFAULT 40,
     notes TEXT
 );
+
+-- start_date NULL means "fall back to the user's first time entry", which is
+-- only meaningful once per user; explicit periods are unique by start date.
+CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_user_start
+    ON clickup.employees (user_id, start_date) WHERE start_date IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_employees_user_open_start
+    ON clickup.employees (user_id) WHERE start_date IS NULL;
+CREATE INDEX IF NOT EXISTS idx_employees_user_id ON clickup.employees (user_id);
+ALTER TABLE clickup.employees
+    DROP CONSTRAINT IF EXISTS employees_period_valid;
+ALTER TABLE clickup.employees
+    ADD CONSTRAINT employees_period_valid
+    CHECK (end_date IS NULL OR start_date IS NULL OR end_date >= start_date);
 
 CREATE TABLE IF NOT EXISTS clickup.folders (
     id TEXT PRIMARY KEY,

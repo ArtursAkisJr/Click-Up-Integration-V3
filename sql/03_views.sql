@@ -192,6 +192,12 @@ WHERE te.duration IS NULL OR te.duration >= 0;
 -- day from the join date (the old view inflated every join month to ~174 h).
 -- weekly_hours pro-rates part-time employees (40 = full time).
 --
+-- clickup.employees holds one row per employment period, so the join below
+-- yields one member row per period and a person who changed contracted hours is
+-- costed at the rate in force on each date. Periods must not overlap or a date
+-- matches twice and capacity doubles; public.clickup_check_employee_periods
+-- reports any overlap.
+--
 -- Absence (vacation, sick leave/PTO, national holiday — see ABSENCE_TASK_IDS in
 -- common/config.py) is deducted from capacity rather than counted against
 -- utilization: a week off removes ~40 h of available hours instead of adding

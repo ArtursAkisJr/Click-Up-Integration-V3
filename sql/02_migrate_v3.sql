@@ -58,6 +58,35 @@ ALTER TABLE clickup.tasks
 -- Empty placeholder replaced by the clickup_fact_wip view.
 DROP TABLE IF EXISTS public.clickup_dim_wip;
 
+-- clickup.employees was one row per person (PRIMARY KEY (user_id)), which could
+-- not represent a change in contracted hours. Move to one row per employment
+-- period; 01_schema.sql only creates the new shape on a fresh database, so an
+-- existing table is converted here, before 03_views.sql reads it.
+ALTER TABLE clickup.employees ADD COLUMN IF NOT EXISTS id BIGSERIAL;
+ALTER TABLE clickup.employees DROP CONSTRAINT IF EXISTS employees_pkey;
+DO $$
+BEGIN
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'clickup.employees'::regclass AND contype = 'p'
+    ) THEN
+        ALTER TABLE clickup.employees ADD PRIMARY KEY (id);
+    END IF;
+END $$;
+ALTER TABLE clickup.employees ALTER COLUMN user_id SET NOT NULL;
+
+-- Flags overlapping periods, which would double a person's capacity. Empty is
+-- the healthy state; the seed script fails if this returns anything.
+CREATE OR REPLACE VIEW public.clickup_check_employee_periods AS
+SELECT a.user_id,
+       a.id AS period_a, a.start_date AS a_start, a.end_date AS a_end,
+       b.id AS period_b, b.start_date AS b_start, b.end_date AS b_end
+FROM clickup.employees a
+JOIN clickup.employees b
+  ON a.user_id = b.user_id
+ AND a.id < b.id
+ AND DATERANGE(a.start_date, a.end_date, '[]') && DATERANGE(b.start_date, b.end_date, '[]');
+
 -- Marker for the incremental sync's webhook-event processing (taskDeleted etc.).
 ALTER TABLE public.clickup_events ADD COLUMN IF NOT EXISTS processed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_clickup_events_unprocessed
