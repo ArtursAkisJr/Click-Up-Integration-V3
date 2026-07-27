@@ -1,6 +1,7 @@
 -- PowerBI reporting views (public schema, clickup_ prefix).
 -- Single source of truth: applied by supabase_upload/supabase_setup.py, which
--- substitutes {{PROJECT_LIST_ID}}, {{CLIENTS_LIST_ID}} and {{TZ}}.
+-- substitutes {{PROJECT_LIST_ID}}, {{CLIENTS_LIST_ID}}, {{TZ}} and
+-- {{ABSENCE_TASK_IDS}}.
 --
 -- Views are dropped first because several change column sets between versions
 -- (CREATE OR REPLACE cannot alter a view's columns).
@@ -190,6 +191,12 @@ WHERE te.duration IS NULL OR te.duration >= 0;
 -- first time entry. A partial first month simply contributes 8 h per working
 -- day from the join date (the old view inflated every join month to ~174 h).
 -- weekly_hours pro-rates part-time employees (40 = full time).
+--
+-- Absence (vacation, sick leave/PTO, national holiday — see ABSENCE_TASK_IDS in
+-- common/config.py) is deducted from capacity rather than counted against
+-- utilization: a week off removes ~40 h of available hours instead of adding
+-- 40 h of unbilled time. Internal work such as admin or business development is
+-- deliberately NOT deducted, since the person was at work and not earning.
 CREATE VIEW public.clickup_fact_standardhours AS
 WITH members AS (
     SELECT
@@ -209,6 +216,17 @@ WITH members AS (
     ) fe ON fe.user_id = tm.id
     WHERE COALESCE(e.start_date, fe.first_entry_date) IS NOT NULL
 ),
+absence AS (
+    SELECT
+        user_id,
+        local_date,
+        SUM(duration_hours) AS absence_hours_logged
+    FROM public.clickup_fact_timesheet
+    WHERE user_id IS NOT NULL
+      AND local_date IS NOT NULL
+      AND task_id IN ({{ABSENCE_TASK_IDS}})
+    GROUP BY user_id, local_date
+),
 daily AS (
     SELECT
         c.date_id,
@@ -220,20 +238,39 @@ daily AS (
         c.holiday_name,
         m.user_id,
         m.join_date,
-        c.standard_hours * (m.weekly_hours / 40.0) AS standard_hours
+        c.standard_hours * (m.weekly_hours / 40.0) AS gross_standard_hours,
+        COALESCE(a.absence_hours_logged, 0) AS absence_hours_logged
     FROM public.clickup_dim_calendar c
     JOIN members m
       ON c.date >= m.join_date
      AND (m.end_date IS NULL OR c.date <= m.end_date)
+    LEFT JOIN absence a
+      ON a.user_id = m.user_id AND a.local_date = c.date
+),
+-- The deduction is capped at the day's own capacity, which keeps two cases
+-- honest: a 12 h vacation entry on an 8 h day removes 8 h (never more, and
+-- never leaking into another day), and absence logged on a weekend or national
+-- holiday removes nothing because that day already carries 0 h. Without the cap
+-- the ~394 h logged against National Holiday would be deducted from days the
+-- calendar had already zeroed out, pushing capacity negative.
+daily_net AS (
+    SELECT
+        d.*,
+        LEAST(d.absence_hours_logged, d.gross_standard_hours) AS absence_hours,
+        d.gross_standard_hours
+            - LEAST(d.absence_hours_logged, d.gross_standard_hours) AS standard_hours
+    FROM daily d
 ),
 monthly AS (
     SELECT
         user_id,
         year,
         month,
-        COUNT(*) FILTER (WHERE standard_hours > 0) AS working_days_in_month,
-        SUM(standard_hours) AS total_standard_hours_in_month
-    FROM daily
+        COUNT(*) FILTER (WHERE gross_standard_hours > 0) AS working_days_in_month,
+        COUNT(*) FILTER (WHERE standard_hours > 0) AS available_days_in_month,
+        SUM(gross_standard_hours) AS total_standard_hours_in_month,
+        SUM(absence_hours) AS total_absence_hours_in_month
+    FROM daily_net
     GROUP BY user_id, year, month
 )
 SELECT
@@ -241,27 +278,36 @@ SELECT
     d.date,
     d.user_id,
     d.join_date,
+    d.gross_standard_hours,
+    d.absence_hours,
     d.standard_hours AS adjusted_standard_hours,
     d.standard_hours AS final_standard_hours,
     mo.working_days_in_month,
+    mo.available_days_in_month,
     mo.total_standard_hours_in_month,
+    mo.total_absence_hours_in_month,
     d.year,
     d.month,
     d.day,
     d.is_weekend,
     d.holiday_name,
     'Active' AS user_status
-FROM daily d
+FROM daily_net d
 LEFT JOIN monthly mo
     ON d.user_id = mo.user_id AND d.year = mo.year AND d.month = mo.month;
 
+-- total_standard_hours_in_month is gross calendar capacity (unchanged meaning for
+-- existing PowerBI measures); total_final_standard_hours is capacity net of
+-- absence and is what utilization divides by.
 CREATE VIEW public.clickup_fact_standardhoursmonthly AS
 SELECT
     user_id,
     year,
     month,
     MAX(working_days_in_month) AS working_days_in_month,
+    MAX(available_days_in_month) AS available_days_in_month,
     MAX(total_standard_hours_in_month) AS total_standard_hours_in_month,
+    MAX(total_absence_hours_in_month) AS total_absence_hours_in_month,
     SUM(final_standard_hours) AS total_final_standard_hours,
     MIN(join_date) AS join_date,
     (DATE_TRUNC('month', MIN(join_date)) =
@@ -270,15 +316,29 @@ SELECT
 FROM public.clickup_fact_standardhours
 GROUP BY user_id, year, month;
 
--- Utilization per user per month: logged and billable hours vs standard hours.
+-- Utilization per user per month: logged and billable hours vs available hours.
+--
+-- standard_hours is net of absence, and absence hours are kept out of the
+-- numerator as well. Both sides matter: deducting absence from capacity while
+-- still counting the 8 h someone logs against "National Holiday" as work would
+-- overstate utilization exactly as much as the old view understated it.
 CREATE VIEW public.clickup_fact_utilization AS
 WITH logged AS (
     SELECT
         user_id,
         EXTRACT(YEAR FROM local_date)::int AS year,
         EXTRACT(MONTH FROM local_date)::int AS month,
-        SUM(duration_hours) AS hours_logged,
-        SUM(duration_hours) FILTER (WHERE billable) AS billable_hours
+        -- `task_id NOT IN (...)` is NULL for entries with no task, which FILTER
+        -- would drop, so untasked hours are re-admitted explicitly.
+        SUM(duration_hours) FILTER (
+            WHERE task_id IS NULL OR task_id NOT IN ({{ABSENCE_TASK_IDS}})
+        ) AS hours_logged,
+        SUM(duration_hours) FILTER (
+            WHERE billable AND (task_id IS NULL OR task_id NOT IN ({{ABSENCE_TASK_IDS}}))
+        ) AS billable_hours,
+        SUM(duration_hours) FILTER (
+            WHERE task_id IN ({{ABSENCE_TASK_IDS}})
+        ) AS absence_hours_logged
     FROM public.clickup_fact_timesheet
     WHERE user_id IS NOT NULL AND local_date IS NOT NULL
     GROUP BY 1, 2, 3
@@ -288,7 +348,9 @@ standard AS (
         user_id,
         year::int AS year,
         month::int AS month,
-        SUM(final_standard_hours) AS standard_hours
+        SUM(final_standard_hours) AS standard_hours,
+        SUM(gross_standard_hours) AS gross_standard_hours,
+        SUM(absence_hours) AS absence_hours
     FROM public.clickup_fact_standardhours
     GROUP BY 1, 2, 3
 )
@@ -300,11 +362,17 @@ SELECT
     s.month,
     MAKE_DATE(s.year, s.month, 1) AS month_start,
     s.standard_hours,
+    s.gross_standard_hours,
+    s.absence_hours,
+    COALESCE(l.absence_hours_logged, 0) AS absence_hours_logged,
     COALESCE(l.hours_logged, 0) AS hours_logged,
     COALESCE(l.billable_hours, 0) AS billable_hours,
     COALESCE(l.hours_logged, 0) - COALESCE(l.billable_hours, 0) AS nonbillable_hours,
     ROUND((100.0 * COALESCE(l.hours_logged, 0) / NULLIF(s.standard_hours, 0))::numeric, 1) AS utilization_pct,
-    ROUND((100.0 * COALESCE(l.billable_hours, 0) / NULLIF(s.standard_hours, 0))::numeric, 1) AS billable_utilization_pct
+    ROUND((100.0 * COALESCE(l.billable_hours, 0) / NULLIF(s.standard_hours, 0))::numeric, 1) AS billable_utilization_pct,
+    -- Utilization against gross calendar capacity, i.e. the pre-fix number.
+    -- Kept so a month can be compared both ways and the change audited.
+    ROUND((100.0 * COALESCE(l.billable_hours, 0) / NULLIF(s.gross_standard_hours, 0))::numeric, 1) AS billable_utilization_gross_pct
 FROM standard s
 LEFT JOIN logged l ON l.user_id = s.user_id AND l.year = s.year AND l.month = s.month
 LEFT JOIN clickup.team_members tm ON tm.id = s.user_id;

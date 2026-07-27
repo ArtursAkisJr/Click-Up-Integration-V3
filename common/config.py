@@ -19,5 +19,22 @@ PROJECT_SPACE_ID = os.getenv('CLICKUP_PROJECT_SPACE_ID')
 # Reporting timezone: time entries are stored in UTC, workdays are local
 LOCAL_TIMEZONE = os.getenv('REPORTING_TIMEZONE', 'Europe/Riga')
 
+# Tasks in the "Non Chargeable Activities" list (901510834619) that represent
+# absence rather than internal work. Hours logged against these reduce a
+# person's available hours instead of counting against their utilization, so a
+# month spent on vacation no longer looks like a month of poor performance.
+# Everything else in that list (General Admin, Business Development,
+# Professional Development, Study leave, ...) is time the person was at work
+# and not earning, so it stays in the denominator by design.
+ABSENCE_TASK_IDS = [
+    task_id.strip()
+    for task_id in os.getenv(
+        'CLICKUP_ABSENCE_TASK_IDS',
+        # Vacation, Sick Leave/PTO, National Holiday
+        '86c3d8n14,86c3d8n3c,86c3d8n7p',
+    ).split(',')
+    if task_id.strip()
+]
+
 # Rolling window (days) re-fetched by the incremental sync to catch edits
 INCREMENTAL_WINDOW_DAYS = int(os.getenv('INCREMENTAL_WINDOW_DAYS', '14'))

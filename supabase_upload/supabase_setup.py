@@ -19,10 +19,23 @@ logger = logging.getLogger(__name__)
 
 SQL_DIR = Path(__file__).parent.parent / 'sql'
 
+def _sql_id_list(task_ids):
+    """Render task IDs as a SQL IN-list literal.
+
+    Falls back to '' rather than NULL when the list is empty: `task_id IN (NULL)`
+    is never true but `task_id NOT IN (NULL)` is never true either, which would
+    silently zero out every logged hour.
+    """
+    if not task_ids:
+        return "''"
+    return ', '.join("'{}'".format(t.replace("'", "''")) for t in task_ids)
+
+
 PLACEHOLDERS = {
     '{{PROJECT_LIST_ID}}': config.PROJECT_LIST_ID,
     '{{CLIENTS_LIST_ID}}': config.CLIENTS_LIST_ID,
     '{{TZ}}': config.LOCAL_TIMEZONE,
+    '{{ABSENCE_TASK_IDS}}': _sql_id_list(config.ABSENCE_TASK_IDS),
 }
 
 
